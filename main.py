@@ -1,146 +1,85 @@
-from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel
-import httpx
+# main.py
 import asyncio
-import re
-import os
-from typing import List, Dict, Set, Optional
+from fastapi import FastAPI, Query
+from fastapi.responses import JSONResponse
+import httpx
+from typing import List, Dict
 
-# Upstream API base URL (can override with env var)
-UPSTREAM_BASE = os.getenv("UPSTREAM_BASE", "https://november7-730026606190.europe-west1.run.app")
-MESSAGES_PATH = "/messages/"
+app = FastAPI(title="Simple Messages Search API")
 
-# Maximum pages to fetch to stay under free tier
-MAX_PAGES = 10  # 10*100 = 1000 messages max
+# Global index
+index: List[Dict] = []
 
-app = FastAPI(title="simple-messages-search")
+# Upstream API base URL
+UPSTREAM_URL = "https://november7-730026606190.europe-west1.run.app/messages/"
 
-# Message model
-class Message(BaseModel):
-    id: str
-    user_id: Optional[str] = None
-    user_name: Optional[str] = None
-    timestamp: Optional[str] = None
-    message: str
+# Max pages to try fetching (to avoid hitting 402 limits)
+MAX_PAGES = 10
+PAGE_SIZE = 100
 
-# --- Tokenizer
-_token_re = re.compile(r"\w+", re.UNICODE)
-def tokenize(text: str):
-    return [t.lower() for t in _token_re.findall(text or "")]
 
-# In-memory stores
-messages_by_id: Dict[str, Message] = {}
-inverted_index: Dict[str, Set[str]] = {}
+async def fetch_page(client: httpx.AsyncClient, skip: int = 0, limit: int = PAGE_SIZE):
+    try:
+        response = await client.get(UPSTREAM_URL, params={"skip": skip, "limit": limit}, timeout=10)
+        if response.status_code == 200:
+            return response.json().get("items", [])
+        else:
+            print(f"HTTP {response.status_code} for skip={skip}, limit={limit}")
+            return []
+    except Exception as e:
+        print(f"Error fetching page skip={skip}: {e}")
+        return []
 
-# Fetch a single page from upstream
-async def fetch_messages_page(client: httpx.AsyncClient, skip: int, limit: int = 100):
-    params = {"skip": skip, "limit": limit}
-    url = f"{UPSTREAM_BASE}{MESSAGES_PATH}"
-    r = await client.get(url, params=params, timeout=10.0)
-    r.raise_for_status()
-    return r.json()
 
-# Build full index from upstream messages
-async def build_index():
-    global messages_by_id, inverted_index
-    tmp_msgs: Dict[str, Message] = {}
-    tmp_index: Dict[str, Set[str]] = {}
-
+async def build_index(max_pages: int = MAX_PAGES):
+    global index
+    index = []
     async with httpx.AsyncClient() as client:
-        skip = 0
-        limit = 100
-        page_count = 0
-
-        while True:
-            try:
-                data = await fetch_messages_page(client, skip=skip, limit=limit)
-            except httpx.HTTPStatusError as e:
-                if e.response.status_code in (405, 402):
-                    print(f"Stopping paging at skip={skip}, HTTP {e.response.status_code}")
-                    break
-                else:
-                    raise e
-
-            items = data.get("items", [])
+        for page in range(max_pages):
+            skip = page * PAGE_SIZE
+            items = await fetch_page(client, skip=skip)
             if not items:
+                print(f"Stopping paging at skip={skip}")
                 break
+            index.extend(items)
+    print(f"Index built: {len(index)} messages")
 
-            for it in items:
-                msg = Message(**it)
-                tmp_msgs[msg.id] = msg
-                tokens = set(tokenize(msg.message) + tokenize(msg.user_name or ""))
-                for t in tokens:
-                    tmp_index.setdefault(t, set()).add(msg.id)
 
-            if len(items) < limit:
-                break
-
-            skip += limit
-            page_count += 1
-            if page_count >= MAX_PAGES:
-                print(f"Reached maximum page limit ({MAX_PAGES}). Stopping.")
-                break
-
-    messages_by_id = tmp_msgs
-    inverted_index = tmp_index
-    print(f"Index built: {len(messages_by_id)} messages")
-
-# Background periodic refresh
-async def periodic_refresh(interval_seconds: int = 300):
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await build_index()
-            print("Index refreshed.")
-        except Exception as e:
-            print("Refresh failed:", e)
-
-# Startup event: build index
 @app.on_event("startup")
 async def startup_event():
     try:
         await build_index()
-        asyncio.create_task(periodic_refresh())
     except Exception as e:
-        print("Startup indexing failed:", e)
+        print(f"Indexing failed at startup: {e}")
 
-# Health check endpoint
+
 @app.get("/healthz")
-def health():
-    return {"status": "ok", "indexed": len(messages_by_id)}
+async def healthz():
+    return JSONResponse({"status": "ok", "indexed": len(index)})
 
-# Search endpoint
+
 @app.get("/search")
-def search(
+async def search(
     q: str = Query(..., min_length=1),
     page: int = Query(1, ge=1),
-    per_page: int = Query(20, ge=1, le=100)
+    per_page: int = Query(10, ge=1, le=100),
 ):
-    if not messages_by_id:
-        raise HTTPException(status_code=503, detail="Index not ready")
+    global index
+    # If index is empty, try building a small partial index on demand
+    if not index:
+        print("Index empty, building partial index on demand...")
+        try:
+            await build_index(max_pages=2)
+        except:
+            pass
 
-    tokens = tokenize(q)
+    # Case-insensitive search in message text
+    filtered = [msg for msg in index if q.lower() in msg.get("message", "").lower()]
+    total = len(filtered)
 
-    if not tokens:
-        all_ids = list(messages_by_id.keys())
-    else:
-        candidate_scores: Dict[str, int] = {}
-        for t in tokens:
-            ids = inverted_index.get(t)
-            if not ids:
-                continue
-            for mid in ids:
-                candidate_scores[mid] = candidate_scores.get(mid, 0) + 1
-
-        if not candidate_scores:
-            return {"total": 0, "items": []}
-
-        sorted_ids = sorted(candidate_scores.items(), key=lambda kv: (-kv[1], kv[0]))
-        all_ids = [mid for mid, _ in sorted_ids]
-
-    total = len(all_ids)
+    # Pagination
     start = (page - 1) * per_page
     end = start + per_page
-    items = [messages_by_id[mid].dict() for mid in all_ids[start:end]]
+    paginated = filtered[start:end]
 
-    return {"total": total, "items": items}
+    return {"total": total, "items": paginated}
